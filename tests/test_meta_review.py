@@ -586,6 +586,42 @@ class KernelModeTest(unittest.TestCase):
         )
         self.assertEqual(result["conclusion"], "success")
 
+    def test_target_register_pr_approved_with_exact_manifest(self) -> None:
+        pr = make_kernel_pr(
+            title="targets: register fah-docs",
+            head={
+                "sha": HEAD_SHA,
+                "ref": "harness/target-register/fah-docs",
+                "repo": {"full_name": KERNEL_REPO},
+            },
+        )
+        gh = self._kernel_gh(pr=pr, files=["targets/fah-docs.yml"])
+        llm, calls = self._llm("approve", "манифест соответствует созданию репозитория")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["issue"], 42)
+        self.assertEqual(len(calls), 1)
+
+    def test_target_register_rejects_other_or_additional_files(self) -> None:
+        for files in (["targets/other.yml"], ["targets/fah-docs.yml", "scripts/x.py"]):
+            with self.subTest(files=files):
+                pr = make_kernel_pr(
+                    head={
+                        "sha": HEAD_SHA,
+                        "ref": "harness/target-register/fah-docs",
+                        "repo": {"full_name": KERNEL_REPO},
+                    }
+                )
+                gh = self._kernel_gh(pr=pr, files=files)
+                llm, calls = self._llm("approve")
+                result = meta_review.review_pull(
+                    gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
+
     def test_kernel_immune_path_rejected_before_llm(self) -> None:
         gh = self._kernel_gh(files=["publish/run.py", "verify/scripts/meta_review.py"])
         llm, calls = self._llm("approve")

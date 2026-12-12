@@ -77,6 +77,7 @@ _LESSON_ID_FALLBACK_RE = re.compile(
 
 # Kernel PR (kernel repo харнеса): ветка задачи, immune-пути, issue в PR body.
 _KERNEL_BRANCH_RE = re.compile(r"^harness/issue-\d+(-[A-Za-z0-9_.-]+)*$")
+_TARGET_REGISTER_BRANCH_RE = re.compile(r"^harness/target-register/([a-z0-9-]+)$")
 _ISSUE_REF_RE = re.compile(r"issues/(\d+)")
 _KERNEL_ISSUE_BRANCH_RE = re.compile(r"^harness/issue-(\d+)")
 # Immune-пути (manage-settings/, verify/) — kernel PR не должен их трогать;
@@ -303,16 +304,20 @@ def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
       (ровно один файл из allow-list + урок из published.json);
     - kernel: PR из ветки ``harness/issue-*`` без meta-edit label — общий
       diff-ревью против задачи из issue (multi-file, без урока);
+    - target-register: автоматический PR ``harness/target-register/<alias>``
+      проходит тот же issue-based review, но детерминированно ограничен одним
+      манифестом ``targets/<alias>.yml``;
     - иначе PR не является предметом этого ревьюера — fail-closed.
     """
     if PR_LABEL in labels:
         return "meta-edit"
     head_ref = str((pr.get("head") or {}).get("ref") or "")
-    if _KERNEL_BRANCH_RE.fullmatch(head_ref):
+    if _KERNEL_BRANCH_RE.fullmatch(head_ref) or _TARGET_REGISTER_BRANCH_RE.fullmatch(head_ref):
         return "kernel"
     raise ReviewError(
         f"PR is neither a meta-edit (label {PR_LABEL!r}) nor a kernel PR "
-        f"(branch {head_ref or '?'!r} must match harness/issue-*)"
+        f"(branch {head_ref or '?'!r} must match harness/issue-* or "
+        "harness/target-register/<alias>)"
     )
 
 
@@ -332,6 +337,19 @@ def check_kernel_files(files: list[str]) -> None:
         raise ReviewError(
             "PR touches immune paths (manage-settings/, verify/): "
             + ", ".join(sorted(offenders))
+        )
+
+
+def check_target_register_files(pr: dict[str, Any], files: list[str]) -> None:
+    """Target-register: ровно один манифест, выведенный из имени ветки."""
+    ref = str((pr.get("head") or {}).get("ref") or "")
+    match = _TARGET_REGISTER_BRANCH_RE.fullmatch(ref)
+    if not match:
+        raise ReviewError("target-register file guard called for a non-target-register PR")
+    expected = f"targets/{match.group(1)}.yml"
+    if len(files) != 1 or normalize_repo_path(files[0]) != expected:
+        raise ReviewError(
+            f"target-register PR must change exactly {expected!r}; got {files!r}"
         )
 
 
@@ -653,6 +671,8 @@ def review_pull(
 
         if mode == "kernel":
             check_kernel_files(file_names)
+            if _TARGET_REGISTER_BRANCH_RE.fullmatch(str(head.get("ref") or "")):
+                check_target_register_files(pr, file_names)
             issue_number = extract_issue_number(pr)
             if issue_number is None:
                 raise ReviewError(
