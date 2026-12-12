@@ -46,6 +46,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT_PATH = ROOT / "review" / "meta_review_prompt.md"
 KERNEL_PROMPT_PATH = ROOT / "review" / "kernel_review_prompt.md"
+TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.md"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
@@ -312,8 +313,10 @@ def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
     if PR_LABEL in labels:
         return "meta-edit"
     head_ref = str((pr.get("head") or {}).get("ref") or "")
-    if _KERNEL_BRANCH_RE.fullmatch(head_ref) or _TARGET_REGISTER_BRANCH_RE.fullmatch(head_ref):
+    if _KERNEL_BRANCH_RE.fullmatch(head_ref):
         return "kernel"
+    if _TARGET_REGISTER_BRANCH_RE.fullmatch(head_ref):
+        return "target-register"
     raise ReviewError(
         f"PR is neither a meta-edit (label {PR_LABEL!r}) nor a kernel PR "
         f"(branch {head_ref or '?'!r} must match harness/issue-* or "
@@ -412,6 +415,31 @@ def build_kernel_prompt(
         .replace("{{DIFF}}", diff_text)
         .replace("{{PR_TITLE}}", str(title or "")[:500])
         .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+    )
+
+
+def build_target_register_prompt(
+    template: str,
+    *,
+    issue_title: str,
+    issue_body: str,
+    diff: str,
+    title: str,
+    body: str,
+    alias: str,
+) -> str:
+    issue_text = f"{issue_title}\n\n{issue_body}".strip()
+    if len(issue_text) > MAX_LESSON_CHARS:
+        issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
+    diff_text = diff or ""
+    if len(diff_text) > MAX_DIFF_CHARS:
+        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
+    return (
+        template.replace("{{ISSUE}}", issue_text)
+        .replace("{{DIFF}}", diff_text)
+        .replace("{{PR_TITLE}}", str(title or "")[:500])
+        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+        .replace("{{ALIAS}}", alias)
     )
 
 
@@ -561,7 +589,7 @@ def _publish(
     mode = str(result.get("mode") or "meta-edit")
     subject = (
         f"issue #{result.get('issue')}"
-        if mode == "kernel"
+        if mode in ("kernel", "target-register")
         else str(result.get("lesson_id") or "")
     )
     comment_body = format_comment(
@@ -592,7 +620,7 @@ def _publish(
             else "meta-review: reviewer unavailable"
         ),
         summary=(
-            f"{'Issue' if mode == 'kernel' else 'Lesson'}: "
+            f"{'Issue' if mode in ('kernel', 'target-register') else 'Lesson'}: "
             f"`{subject or 'unknown'}`\n\n"
             f"Verdict: `{verdict}`\n\n{summary}"
         ),
@@ -669,10 +697,50 @@ def review_pull(
         result["files"] = file_names
         body = str(pr.get("body") or "")
 
-        if mode == "kernel":
+        if mode == "target-register":
             check_kernel_files(file_names)
-            if _TARGET_REGISTER_BRANCH_RE.fullmatch(str(head.get("ref") or "")):
-                check_target_register_files(pr, file_names)
+            check_target_register_files(pr, file_names)
+            issue_number = extract_issue_number(pr)
+            if issue_number is None:
+                raise ReviewError(
+                    "target-register PR: cannot determine issue number "
+                    "(body must link the repository-creation issue)"
+                )
+            result["issue"] = issue_number
+            try:
+                issue = gh.get_issue(repo, issue_number)
+            except Exception as exc:
+                raise ReviewError(
+                    f"target-register PR: cannot fetch issue #{issue_number}: {exc}"
+                ) from exc
+            if str(issue.get("pull_request") or ""):
+                raise ReviewError(
+                    f"target-register PR: #{issue_number} is a pull request, not an issue"
+                )
+            issue_title = str(issue.get("title") or "")
+            issue_body = str(issue.get("body") or "")
+            diff = gh.get_pull_diff(repo, pr_number)
+            if not diff.strip():
+                raise ReviewError("PR diff is empty")
+            alias = _TARGET_REGISTER_BRANCH_RE.fullmatch(
+                str(head.get("ref") or "")
+            ).group(1)  # detect_mode уже подтвердил формат ветки
+            template = (
+                prompt_template
+                if prompt_template is not None
+                else TARGET_REGISTER_PROMPT_PATH.read_text(encoding="utf-8")
+            )
+            prompt = build_target_register_prompt(
+                template,
+                issue_title=issue_title,
+                issue_body=issue_body,
+                diff=diff,
+                title=str(pr.get("title") or ""),
+                body=body,
+                alias=alias,
+            )
+        elif mode == "kernel":
+            check_kernel_files(file_names)
             issue_number = extract_issue_number(pr)
             if issue_number is None:
                 raise ReviewError(
